@@ -28,8 +28,8 @@ kubelet cAdvisor + kube-state-metrics
 | kubectl | 1.35.0 |
 | python3 | 3.13 (used by `verify.sh` for JSON parsing) |
 
-Pinned in the lab: kube-prometheus-stack chart 92.9.0, prom-label-proxy v0.11.0, nginx 1.29-alpine,
-curl 8.11.1, Grafana 12.0.2, Kubernetes v1.35.0 on the host (tenant vClusters run v1.36.0, the vCluster default).
+Pinned in the lab: Cilium 1.20.5, kube-prometheus-stack chart 92.9.0, prom-label-proxy v0.11.0, nginx 1.29-alpine,
+curl 8.11.1, Grafana 12.0.2, Kubernetes v1.35.0 on the control plane cluster (tenant clusters run v1.36.0, the vCluster default).
 
 ## Quick start
 
@@ -40,8 +40,8 @@ curl 8.11.1, Grafana 12.0.2, Kubernetes v1.35.0 on the host (tenant vClusters ru
 ./cleanup.sh    # removes everything
 ```
 
-`setup.sh` creates a host cluster named `obs-host` (vCluster docker driver, 1 control plane and
-2 workers), installs the monitoring stack and a platform Grafana on the host, creates three tenant vClusters
+`setup.sh` creates a control plane cluster named `obs-host` (vCluster docker driver, 1 control plane and
+2 workers) with Cilium as the CNI and `NetworkPolicy` engine, installs the monitoring stack and a platform Grafana, creates three tenant clusters
 (`team-a`, `team-b`, `team-c`) and deploys one workload and a Grafana in each. Every command uses the explicit kube context
 `vcluster-docker_obs-host`, so it never touches your other clusters.
 
@@ -49,10 +49,11 @@ curl 8.11.1, Grafana 12.0.2, Kubernetes v1.35.0 on the host (tenant vClusters ru
 
 | File | Purpose |
 |---|---|
-| `vcluster.yaml` | Host cluster config (docker driver, 2 workers, flannel) |
+| `vcluster.yaml` | Control plane cluster config (docker driver, 2 workers, Flannel and kube-proxy disabled for Cilium) |
 | `prom-values.yaml` | kube-prometheus-stack values: relabel rules for cAdvisor and KSM, Alertmanager routes |
 | `proxy/team-*.yaml` | One prom-label-proxy per tenant with a fixed `--label-value` |
-| `tenants/vcluster-team-*.yaml` | Tenant config: replicates the host proxy in as `default/tenant-metrics` |
+| `networkpolicies.yaml` | Default-deny ingress in `monitoring` plus per-tenant ingress rules enforced by Cilium |
+| `tenants/vcluster-team-*.yaml` | Tenant config: replicates the control plane proxy in as `default/tenant-metrics` |
 | `workloads.yaml.tpl` | Sample workload, rendered per tenant by `setup.sh` |
 | `long-name-pod.yaml` | Pod whose host name is hashed, to show the relabeling limit |
 | `grafana.yaml.tpl`, `dashboards/tenant-resources.json` | Grafana deployed inside each tenant, with the tenant endpoint as its only datasource |
@@ -89,9 +90,13 @@ kubectl --context vcluster-docker_obs-host -n monitoring port-forward svc/grafan
 
 ## Known limits
 
-- Pods whose host name is shortened by vCluster (over 63 characters) keep their host `pod` and
-  `namespace` labels and get no `host_*` labels. The tenant label comes from the `vc-<name>` host
-  namespace convention, so tenants must run in a namespace named `vc-<tenant>`.
+- This pattern applies to vCluster's **Shared Nodes** model, where tenant pods sync into namespaces
+  on the control plane cluster. With **Private Nodes**, tenant workloads run on dedicated nodes outside
+  the control plane cluster's cAdvisor and kube-state-metrics.
+- Pods whose translated name exceeds 63 characters (`<52-char-prefix>-<10-hex-sha256>`) keep their
+  translated `pod` and `namespace` labels (`host_pod` and `host_namespace` are preserved). The `vcluster`
+  label is always derived from the `vc-<tenant>` namespace, so tenant namespaces must follow `vc-<tenant>`
+  and tenant cluster names must not contain `-x-`.
 - After a Docker restart the worker containers can come back with swapped IPs and
   `kubectl exec` fails on the workers. `setup.sh` detects and repairs this.
 - One shared Prometheus is a single point of failure with local retention. See the last section of

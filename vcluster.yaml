@@ -4,9 +4,11 @@ experimental:
       - name: worker-1
       - name: worker-2
 deploy:
+  kubeProxy:
+    enabled: false  # Cilium replaces kube-proxy via eBPF
   cni:
     flannel:
-      enabled: true  # Default Flannel CNI, nodes stay NotReady without a CNI
+      enabled: false  # Cilium replaces Flannel and enforces NetworkPolicy
 
 controlPlane:
   distro:

@@ -50,20 +50,27 @@ for r in sorted(json.load(sys.stdin)["data"]["result"], key=lambda r:r["metric"]
 
 echo
 echo "== 3. Isolation: attacks from a pod inside team-a"
+prom_pod_ip=$(kubectl --context "$CTX" -n monitoring get pods -l app.kubernetes.io/name=prometheus -o jsonpath='{.items[0].status.podIP}')
+proxy_b_ip=$(kubectl --context "$CTX" -n monitoring get svc prom-proxy-team-b -o jsonpath='{.spec.clusterIP}')
+expect "NetworkPolicies installed in monitoring" "6" \
+  "$(kubectl --context "$CTX" -n monitoring get netpol -o name 2>/dev/null | wc -l | tr -d ' ')"
+
 probe=$(mktemp)
-cat > "$probe" <<'EOF'
+cat > "$probe" <<EOF
 U=http://tenant-metrics.default.svc:8080
 Q='container_memory_working_set_bytes{namespace="payments",container="app"}'
 vc() { grep -o '"vcluster":"[^"]*"' | sort -u | tr '\n' ' '; }
-echo "normal=$(curl -s -G $U/api/v1/query --data-urlencode "query=$Q" | vc)"
-echo "matcher_code=$(curl -s -o /dev/null -w '%{http_code}' -G $U/api/v1/query --data-urlencode 'query=container_memory_working_set_bytes{vcluster="team-b"}')"
-echo "param=$(curl -s -G $U/api/v1/query --data-urlencode "query=$Q" --data-urlencode 'vcluster=team-b' | vc)"
-echo "header=$(curl -s -H 'X-Vcluster: team-b' -G $U/api/v1/query --data-urlencode "query=$Q" | vc)"
-echo "series_b=$(curl -s -G $U/api/v1/series --data-urlencode 'match[]={vcluster="team-b"}')"
-echo "labels=$(curl -s $U/api/v1/label/vcluster/values)"
-echo "config_code=$(curl -s -o /dev/null -w '%{http_code}' $U/api/v1/status/config)"
-echo "admin_code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$U/api/v1/admin/tsdb/delete_series?match[]={vcluster=\"team-a\"}")"
-echo "federate_b_bytes=$(curl -s -G $U/federate --data-urlencode 'match[]={vcluster="team-b"}' | wc -c | tr -d ' ')"
+echo "normal=\$(curl -s -G \$U/api/v1/query --data-urlencode "query=\$Q" | vc)"
+echo "matcher_code=\$(curl -s -o /dev/null -w '%{http_code}' -G \$U/api/v1/query --data-urlencode 'query=container_memory_working_set_bytes{vcluster="team-b"}')"
+echo "param=\$(curl -s -G \$U/api/v1/query --data-urlencode "query=\$Q" --data-urlencode 'vcluster=team-b' | vc)"
+echo "header=\$(curl -s -H 'X-Vcluster: team-b' -G \$U/api/v1/query --data-urlencode "query=\$Q" | vc)"
+echo "series_b=\$(curl -s -G \$U/api/v1/series --data-urlencode 'match[]={vcluster="team-b"}')"
+echo "labels=\$(curl -s \$U/api/v1/label/vcluster/values)"
+echo "config_code=\$(curl -s -o /dev/null -w '%{http_code}' \$U/api/v1/status/config)"
+echo "admin_code=\$(curl -s -o /dev/null -w '%{http_code}' -X POST "\$U/api/v1/admin/tsdb/delete_series?match[]={vcluster=\"team-a\"}")"
+echo "federate_b_bytes=\$(curl -s -G \$U/federate --data-urlencode 'match[]={vcluster="team-b"}' | wc -c | tr -d ' ')"
+echo "direct_prom_code=\$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://${prom_pod_ip}:9090/-/ready)"
+echo "direct_proxy_b_code=\$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://${proxy_b_ip}:8080/healthz)"
 EOF
 out=$(vcluster connect team-a -n vc-team-a --driver helm --context "$CTX" -- \
   kubectl run verify-probe --rm -i --restart=Never --image=curlimages/curl:8.11.1 --command -- sh -c "$(cat "$probe")" 2>&1 \
@@ -79,6 +86,8 @@ expect "label values only list team-a"              '{"status":"success","data":
 expect "config endpoint is blocked"                 "404"                  "$(get config_code)"
 expect "admin API is blocked"                       "404"                  "$(get admin_code)"
 expect "federate for team-b returns nothing"        "0"                    "$(get federate_b_bytes)"
+expect "direct Prometheus PodIP blocked by Cilium"  "000"                  "$(get direct_prom_code)"
+expect "team-b proxy ClusterIP blocked by Cilium"   "000"                  "$(get direct_proxy_b_code)"
 
 echo
 echo "== 4. Alerts reach only the owning team"
@@ -93,7 +102,7 @@ expect "hashed pod is visible to team-a" "1" \
   "$(prom 'count(container_memory_working_set_bytes{vcluster="team-a",pod=~"reconciliation.*",container="app"})' | first_value)"
 prom 'container_memory_working_set_bytes{pod=~"reconciliation.*",container="app",vcluster="team-a"}' | python3 -c 'import sys,json
 for r in json.load(sys.stdin)["data"]["result"]:
-    m=r["metric"]; print("      ", {k:m.get(k) for k in ("pod","namespace","vcluster","host_pod")}, "(pod and namespace stay host names, no host_pod)")'
+    m=r["metric"]; print("      ", {k:m.get(k) for k in ("pod","namespace","vcluster","host_pod","host_namespace")}, "(pod and namespace stay host names)")'
 
 echo
 echo "== 6. Grafana inside each tenant only sees that tenant"

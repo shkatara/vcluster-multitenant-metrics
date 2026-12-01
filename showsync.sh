@@ -21,12 +21,15 @@ echo
 echo "== On the host, namespace $NS: deployments (tenant workloads are not here)"
 host get deploy 2>&1
 echo
-echo "== Labels the syncer stamps on a host pod"
+echo "== Labels and annotations the syncer stamps on a host pod"
 host get pods -l vcluster.loft.sh/managed-by="$T" -o json | python3 -c 'import sys,json
 m=json.load(sys.stdin)["items"][0]["metadata"]
-print(m["name"]); p=m["labels"]
-for k in sorted(p):
-    if k.startswith("vcluster.loft.sh/") and "ns-label" not in k: print("  %s=%s" % (k, p[k]))'
+print(m["name"])
+skip=("ns-label","token-","owner-","labels")
+for kind, d in (("label", m.get("labels", {})), ("annotation", m.get("annotations", {}))):
+    for k in sorted(d):
+        if k.startswith("vcluster.loft.sh/") and not any(s in k for s in skip):
+            print("  [%s] %s=%s" % (kind, k, d[k]))'
 echo
 echo "== Kubernetes version: inside $T vs host"
 echo "inside: $(in_tenant kubectl version | grep -i server)"

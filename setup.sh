@@ -2,12 +2,13 @@
 # Builds the single-scrape multi-tenant metrics lab. Safe to re-run.
 #
 # Prerequisites: docker, vcluster CLI >= 0.36, helm, kubectl, python3
-# Pinned: kube-prometheus-stack 92.9.0, prom-label-proxy v0.11.0, Grafana 12.0.2, vCluster k8s v1.35.0
+# Pinned: Cilium 1.20.5, kube-prometheus-stack 92.9.0, prom-label-proxy v0.11.0, Grafana 12.0.2, vCluster k8s v1.35.0
 set -euo pipefail
 cd "$(dirname "$0")"
 
 HOST=obs-host
 CTX="vcluster-docker_${HOST}"
+CILIUM_VERSION=1.20.5
 KPS_VERSION=92.9.0
 TENANTS=(team-a team-b team-c)
 
@@ -41,6 +42,29 @@ fix_worker_ips() {
   fi
 }
 
+install_cilium() {
+  log "Cilium ${CILIUM_VERSION} (CNI, kube-proxy replacement, NetworkPolicy)"
+  helm repo add cilium https://helm.cilium.io/ >/dev/null 2>&1 || true
+  helm repo update cilium >/dev/null
+  local api_ip api_port
+  api_ip=$(k -n default get endpoints kubernetes -o jsonpath='{.subsets[0].addresses[0].ip}' 2>/dev/null || true)
+  api_port=$(k -n default get endpoints kubernetes -o jsonpath='{.subsets[0].ports[0].port}' 2>/dev/null || true)
+  if [ -z "${api_ip}" ]; then
+    api_ip=$(k -n default get endpointslice kubernetes -o jsonpath='{.endpoints[0].addresses[0]}')
+    api_port=$(k -n default get endpointslice kubernetes -o jsonpath='{.ports[0].port}')
+  fi
+  helm upgrade --install cilium cilium/cilium \
+    --version "${CILIUM_VERSION}" --kube-context "${CTX}" -n kube-system \
+    --set kubeProxyReplacement=true \
+    --set "k8sServiceHost=${api_ip}" \
+    --set "k8sServicePort=${api_port}" \
+    --set ipam.mode=kubernetes \
+    --set operator.replicas=1 \
+    --set envoy.enabled=false \
+    --set image.pullPolicy=IfNotPresent
+  k -n kube-system rollout status ds/cilium --timeout=180s
+}
+
 ensure_host() {
   log "Host cluster ${HOST}"
   if vcluster list --driver docker 2>/dev/null | grep -q "${HOST}"; then
@@ -51,6 +75,7 @@ ensure_host() {
     vcluster create "${HOST}" --driver docker -f vcluster.yaml
   fi
   until k get nodes >/dev/null 2>&1; do sleep 3; done
+  install_cilium
   k wait --for=condition=Ready node --all --timeout=180s
   fix_worker_ips
 }
@@ -91,8 +116,9 @@ install_grafana() {
 }
 
 create_tenants() {
-  log "Per-tenant label proxies"
+  log "Per-tenant label proxies and monitoring NetworkPolicies"
   k apply -f proxy/
+  k apply -f networkpolicies.yaml
 
   for t in "${TENANTS[@]}"; do
     log "vCluster ${t}"

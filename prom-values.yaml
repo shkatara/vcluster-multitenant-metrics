@@ -1,42 +1,54 @@
 # kube-prometheus-stack 92.9.0 values for the single-scrape multi-tenant lab.
 #
-# vCluster names synced pods on the host as <pod>-x-<namespace>-x-<vcluster>.
-# These rules translate that name back into the labels a tenant expects, and
-# keep the physical coordinates in host_pod / host_namespace for platform SREs.
-# The same rules run on cAdvisor (usage) and kube-state-metrics (requests, limits, state),
-# so usage / requests joins work on identical labels.
+# vCluster names synced pods on the control plane cluster as <pod>-x-<namespace>-x-<vcluster>
+# (or <52-char-prefix>-<10-hex-sha256> when the translated name exceeds 63 characters).
 #
-# Order matters: host_* labels are written first, namespace and pod are overwritten last.
+# Platform naming requirements for these rules:
+#   1. Every tenant cluster runs in a namespace named vc-<tenant>.
+#   2. Tenant cluster names do not contain "-x-" (vCluster's unescaped separator).
+#
+# Security property: the security-critical `vcluster` label is derived ONLY from the
+# platform-controlled `vc-<tenant>` namespace, never from the pod name. Hashed names skip
+# the `-x-` pod/namespace split rules so `-x-` inside a truncated prefix cannot corrupt labels.
 x-vcluster-relabelings: &vclusterRelabelings
-  # Fallback for pods whose host name was shortened with a hash (no "-x-" left in the name):
-  # vCluster ends such names with "-" plus 10 hex characters. For those, derive the tenant
-  # from the host namespace convention vc-<name>. Restricting it to hashed names keeps the
-  # vCluster control plane pod (team-a-0) out of the tenant view. The name-based rules below
-  # still handle every pod whose name does contain "-x-".
-  - sourceLabels: [namespace, pod]
-    regex: vc-(.+);.+-[0-9a-f]{10}
+  # 1. Flag synced pods shortened by vCluster's SafeConcatName (51-52 chars + "-" + 10 hex chars).
+  - &vcMarkHashed
+    sourceLabels: [namespace, pod]
+    regex: vc-.+;.{51,52}-[0-9a-f]{10}
+    targetLabel: __tmp_hashed
+    replacement: "true"
+  # 2. Derive vcluster strictly from vc-<tenant> for synced pods (keeps team-a-0 excluded).
+  - &vcSetTenant
+    sourceLabels: [namespace, pod, __tmp_hashed]
+    regex: vc-(.+);(.+-x-.+-x-.+;|.+;true)
     targetLabel: vcluster
     replacement: $1
-  - sourceLabels: [pod]
-    regex: (.+-x-.+-x-.+)
+  # 3. Keep physical coordinates on synced tenant pods for platform engineers.
+  - &vcKeepHostPod
+    sourceLabels: [vcluster, pod]
+    regex: .+;(.+)
     targetLabel: host_pod
     replacement: $1
-  - sourceLabels: [namespace, pod]
-    regex: (.+);.+-x-.+-x-.+
+  - &vcKeepHostNamespace
+    sourceLabels: [vcluster, namespace]
+    regex: .+;(.+)
     targetLabel: host_namespace
     replacement: $1
-  - sourceLabels: [pod]
-    regex: .+-x-.+-x-(.+)
-    targetLabel: vcluster
-    replacement: $1
-  - sourceLabels: [pod]
-    regex: .+-x-(.+)-x-.+
+  # 4. Restore tenant namespace and pod labels only on unhashed synced pods.
+  - &vcSplitNamespace
+    sourceLabels: [vcluster, __tmp_hashed, pod]
+    regex: .+;;.+-x-(.+)-x-.+
     targetLabel: namespace
     replacement: $1
-  - sourceLabels: [pod]
-    regex: (.+)-x-.+-x-.+
+  - &vcSplitPod
+    sourceLabels: [vcluster, __tmp_hashed, pod]
+    regex: .+;;(.+)-x-.+-x-.+
     targetLabel: pod
     replacement: $1
+  # 5. Remove temporary marker (metric_relabel_configs does not auto-drop __tmp_* labels).
+  - &vcDropTmp
+    regex: __tmp_hashed
+    action: labeldrop
 
 grafana:
   enabled: false
@@ -69,7 +81,7 @@ alertmanager:
         webhook_configs:
           - url: http://alert-sink.monitoring.svc:8080/team-c
 
-# The host is a standalone vCluster, so these control plane targets are not scrapeable.
+# The control plane cluster runs via vCluster's docker driver, so these targets are not exposed.
 kubeControllerManager:
   enabled: false
 kubeScheduler:
@@ -81,7 +93,34 @@ kubeProxy:
 
 kubelet:
   serviceMonitor:
-    cAdvisorMetricRelabelings: *vclusterRelabelings
+    # Setting cAdvisorMetricRelabelings overrides kube-prometheus-stack's default drop list,
+    # so keep the chart's default high-cardinality drops before applying tenant relabeling.
+    cAdvisorMetricRelabelings:
+      - sourceLabels: [__name__]
+        action: drop
+        regex: 'container_cpu_(cfs_throttled_seconds_total|load_average_10s|system_seconds_total|user_seconds_total)'
+      - sourceLabels: [__name__]
+        action: drop
+        regex: 'container_fs_(io_current|io_time_seconds_total|io_time_weighted_seconds_total|reads_merged_total|sector_reads_total|sector_writes_total|writes_merged_total)'
+      - sourceLabels: [__name__]
+        action: drop
+        regex: 'container_memory_(mapped_file|swap)'
+      - sourceLabels: [__name__]
+        action: drop
+        regex: 'container_(file_descriptors|tasks_state|threads_max)'
+      - sourceLabels: [__name__]
+        action: drop
+        regex: 'container_spec.*'
+      - sourceLabels: [id, pod]
+        action: drop
+        regex: '.+;'
+      - *vcMarkHashed
+      - *vcSetTenant
+      - *vcKeepHostPod
+      - *vcKeepHostNamespace
+      - *vcSplitNamespace
+      - *vcSplitPod
+      - *vcDropTmp
 
 kube-state-metrics:
   prometheus:

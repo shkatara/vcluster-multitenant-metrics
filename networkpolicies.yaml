@@ -1,0 +1,108 @@
+# Network-layer isolation for the monitoring namespace on Shared Nodes (enforced by Cilium).
+#
+# Why this matters: prom-label-proxy isolates PromQL at the query layer, and Cilium enforces
+# these NetworkPolicies on the pod network so a tenant pod (or a tenant Grafana admin adding a
+# second datasource) cannot connect directly to Prometheus on :9090, another tenant's proxy on
+# :8080, kube-state-metrics on :8080, Alertmanager on :9093, or grafana-host on :3000.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: monitoring
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
+# Allow Prometheus, Alertmanager, kube-state-metrics, alert-sink, proxies, and grafana-host
+# inside monitoring to reach each other (self-scrapes, upstream proxy calls, alert webhooks).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-monitoring-internal
+  namespace: monitoring
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector: {}
+---
+# Allow kube-apiserver to reach Prometheus Operator's TLS admission webhook (:10250)
+# when PrometheusRule manifests or Helm upgrades are applied.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-operator-webhook
+  namespace: monitoring
+spec:
+  podSelector:
+    matchLabels:
+      app: kube-prometheus-stack-operator
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 10250
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-prom-proxy-team-a
+  namespace: monitoring
+spec:
+  podSelector:
+    matchLabels:
+      app: prom-proxy-team-a
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: vc-team-a
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-prom-proxy-team-b
+  namespace: monitoring
+spec:
+  podSelector:
+    matchLabels:
+      app: prom-proxy-team-b
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: vc-team-b
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-prom-proxy-team-c
+  namespace: monitoring
+spec:
+  podSelector:
+    matchLabels:
+      app: prom-proxy-team-c
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: vc-team-c
+      ports:
+        - protocol: TCP
+          port: 8080
